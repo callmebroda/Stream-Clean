@@ -2593,14 +2593,25 @@ def strip_launch_refresh(root):
 
     p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/HomeScreen.kt")
     s = read(p)
+    # 1.10.2: the rows are also asked again when the app comes back to the
+    # foreground. The gate stays on the first composition: a returning session
+    # does not refetch at launch, a later foreground return does.
     s = _swap_text(s,
-        "    if (customizable) LaunchedEffect(spotifyConnected) { SpotifyHomeFeed.refresh(spotifyConnected) }\n",
-        "    // A returning Spotify session does not refetch its rows at launch; the pull\n"
-        "    // gesture below, or signing in during the session, does.\n"
-        "    var spotifyFeedSeen by remember { mutableStateOf(false) }\n"
-        "    if (customizable) LaunchedEffect(spotifyConnected) {\n"
-        "        if (spotifyFeedSeen || !spotifyConnected) SpotifyHomeFeed.refresh(spotifyConnected)\n"
-        "        spotifyFeedSeen = true\n"
+        "    if (customizable) {\n"
+        "        // Coming back to the app asks too: it can sit in the background for days without Home being made again.\n"
+        "        val foreground = rememberIsForeground()\n"
+        "        LaunchedEffect(spotifyConnected, foreground) { if (foreground) SpotifyHomeFeed.refresh(spotifyConnected) }\n"
+        "    }\n",
+        "    if (customizable) {\n"
+        "        // Coming back to the app asks too: it can sit in the background for days without Home being made again.\n"
+        "        val foreground = rememberIsForeground()\n"
+        "        // A returning Spotify session does not refetch its rows at launch; the pull\n"
+        "        // gesture below, or signing in during the session, does.\n"
+        "        var spotifyFeedSeen by remember { mutableStateOf(false) }\n"
+        "        LaunchedEffect(spotifyConnected, foreground) {\n"
+        "            if (foreground && (spotifyFeedSeen || !spotifyConnected)) SpotifyHomeFeed.refresh(spotifyConnected)\n"
+        "            spotifyFeedSeen = true\n"
+        "        }\n"
         "    }\n",
         "HomeScreen Spotify Home refresh")
     write(p, s)
@@ -2739,12 +2750,20 @@ def strip_cast_and_wear(root):
         "app/src/main/java/com/music/laya/ui/components/CastDialog.kt",
         "app/src/main/java/com/music/laya/wear",
         "app/src/main/java/com/music/laya/ui/screens/WearOsSettings.kt",
+        # Laya Connect (1.10.2): a remote speaker over the LAN, built on the same
+        # RemoteSpeaker/CastSink plumbing as Cast and the watch — PeerSpeaker
+        # implements RemoteSpeaker and LanConnect drives CastController and
+        # WearBridge. With those gone it is the one remote speaker left, and the
+        # phone plays on the phone, so it goes with them.
+        "app/src/main/java/com/music/laya/connect",
+        "app/src/main/java/com/music/laya/ui/screens/ConnectSettings.kt",
     ):
         if not delete_path(root, rel):
             raise RuleError(f"cast/wear: {rel} is missing")
     log("gms", "deleted the cast package (CastController, CastPlayback, CastOptionsProvider, "
                "RemoteSpeaker), CastDialog.kt, the wear package (WearBridge, WatchInstaller, "
-               "WatchOutputState, WatchInstallTypes) and WearOsSettings.kt")
+               "WatchOutputState, WatchInstallTypes), WearOsSettings.kt and the Laya Connect "
+               "package (LanConnect, PeerSpeaker, ConnectStore) with ConnectSettings.kt")
 
     # ── the manifest components ─────────────────────────────────────────
     p = os.path.join(root, "app/src/main/AndroidManifest.xml")
@@ -2837,9 +2856,22 @@ def strip_cast_and_wear(root):
         "onChanged = { publishWidgetState() })\n"
         "    }\n"
         "\n"
+        # 1.10.2: Laya Connect's speaker sits between the watch and the list of
+        # them — same model, a LAN peer instead of a watch. It goes with them.
+        "    /**\n"
+        "     * Another Laya device on the network (a TV, another phone) as the\n"
+        "     * speaker: the watch's model again, over Laya Connect. See\n"
+        "     * [com.music.laya.connect.PeerSpeaker].\n"
+        "     */\n"
+        "    private val peerSpeaker by lazy {\n"
+        "        com.music.laya.connect.LanConnect.createSpeaker(localPlayer = { player }, "
+        "onChanged = { publishWidgetState() })\n"
+        "    }\n"
+        "\n"
         "    /** Every remote speaker, as the one the session player reports. */\n"
-        "    private val speakers by lazy { Speakers(listOf(castPlayback, watchSpeaker)) }\n"
-        "\n"), "the castPlayback, watchSpeaker and speakers fields")
+        "    private val speakers by lazy { Speakers(listOf(castPlayback, watchSpeaker, "
+        "peerSpeaker)) }\n"
+        "\n"), "the castPlayback, watchSpeaker, peerSpeaker and speakers fields")
 
     # the transitions told to them
     s = _drop_text(s, (
@@ -2914,6 +2946,7 @@ def strip_cast_and_wear(root):
     s = _drop_text(s, (
         "        WearBridge.attachStreams(null)\n"
         "        WearBridge.releaseSpeaker()\n"
+        "        com.music.laya.connect.LanConnect.releaseSpeaker()\n"
         "        // Let go of the receiver's player but leave its session alone: a\n"
         "        // service that idles out while casting is not the listener choosing to\n"
         "        // stop, and the next one picks the session up where it was.\n"
@@ -3092,6 +3125,7 @@ def strip_cast_and_wear(root):
     p = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/AndroidPlayerHost.kt")
     s = read(p)
     for imp in ("import com.music.laya.wear.WearBridge",
+                "import com.music.laya.connect.LanConnect",
                 "import com.music.laya.playback.cast.CastController"):
         s = _drop_lines(s, imp, imp)
     s = _swap_text(s, (
@@ -3105,10 +3139,11 @@ def strip_cast_and_wear(root):
         "        val outputs = rememberAndroidAudioOutputs()\n"
         "        val cast by CastController.state.collectAsStateWithLifecycle()\n"
         "        val watch by WearBridge.watchOutput.collectAsStateWithLifecycle()\n"
+        "        val peer by LanConnect.speakerPeer.collectAsStateWithLifecycle()\n"
         "        // While a receiver is the speaker no output of this phone is the one\n"
-        "        // playing, so none of them is lit; the Cast or watch row is.\n"
-        "        return if (cast.casting || watch.active) outputs.map { it.copy(isActive = false) } "
-        "else outputs\n"
+        "        // playing, so none of them is lit; the Cast, watch or Connect row is.\n"
+        "        return if (cast.casting || watch.active || peer != null) outputs.map { "
+        "it.copy(isActive = false) } else outputs\n"
         "    }\n"),
         "    @Composable\n"
         "    override fun rememberAudioOutputs(): List<AudioOutputDevice> =\n"
@@ -3120,6 +3155,7 @@ def strip_cast_and_wear(root):
         "        if (CastController.state.value.casting) CastController.disconnect(resumeHere = true)\n"
         "        AudioRouting.select(id)\n"
         "        WearBridge.leaveWatchOutput()\n"
+        "        LanConnect.leavePeer(resumeHere = true)\n"
         "    }\n"
         "\n"
         "    override val watchOutput: StateFlow<WatchOutputUi> by lazy {\n"
@@ -3135,6 +3171,7 @@ def strip_cast_and_wear(root):
         "        // One speaker at a time: a receiver lets go first, quietly, and the\n"
         "        // watch picks the queue up from where the phone's player is.\n"
         "        if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)\n"
+        "        LanConnect.leavePeer(resumeHere = false)\n"
         "        WearBridge.selectWatchOutput()\n"
         "    }\n"
         "\n"),
@@ -3142,6 +3179,33 @@ def strip_cast_and_wear(root):
         "        AudioRouting.select(id)\n"
         "    }\n"
         "\n", "selectAudioOutput and the watch output overrides")
+    # 1.10.2: Laya Connect's peers in the output sheet. The host interface's own
+    # no-connect default (an empty list) answers for them, as it does for Cast
+    # and the watch.
+    s = _drop_text(s, (
+        "    override val connectOutputs: StateFlow<List<ConnectOutputUi>> by lazy {\n"
+        "        combine(LanConnect.peers, LanConnect.nearby, LanConnect.speakerPeer) "
+        "{ peers, nearby, speaker ->\n"
+        "            peers.map { peer ->\n"
+        "                ConnectOutputUi(\n"
+        "                    id = peer.id,\n"
+        "                    name = peer.name,\n"
+        "                    form = peer.form,\n"
+        "                    active = peer.id == speaker,\n"
+        "                    playing = peer.state?.takeIf { it.active && it.playing && "
+        "peer.id != speaker }?.track?.title,\n"
+        "                )\n"
+        "            } + nearby.map { found ->\n"
+        "                ConnectOutputUi(id = found.id, name = found.name, form = found.form, "
+        "active = false, paired = found.paired)\n"
+        "            }\n"
+        "        }.stateIn(scope, SharingStarted.Eagerly, emptyList())\n"
+        "    }\n"
+        "\n"
+        "    override fun refreshConnectOutputs() = LanConnect.discover()\n"
+        "\n"
+        "    override fun selectConnectOutput(id: String) = LanConnect.selectPeer(id)\n"
+        "\n"), "the connect output overrides")
     s = _drop_text(s, (
         "    override val castState: StateFlow<CastUi> by lazy {\n"
         "        CastController.ensureStarted(app)\n"
@@ -3176,9 +3240,17 @@ def strip_cast_and_wear(root):
         "        CastController.state.map { it.casting },\n"
         "        WearBridge.watchOutput,\n"
         "        DacVolume.level,\n"
-        "    ) { phone, receiver, casting, watch, dac ->\n"
+        "        LanConnect.speakerVolume,\n"
+        "    ) { values ->\n"
+        "        val phone = values[0] as Float\n"
+        "        val receiver = values[1] as Float\n"
+        "        val casting = values[2] as Boolean\n"
+        "        val watch = values[3] as com.music.laya.wear.WatchOutputState\n"
+        "        val dac = values[4] as Float?\n"
+        "        val peer = values[5] as Float?\n"
         "        when {\n"
         "            casting -> receiver\n"
+        "            peer != null -> peer\n"
         "            watch.active -> watch.volume\n"
         "            // Direct USB: the music stream no longer reaches the DAC, so its\n"
         "            // own hardware volume is the only one that means anything.\n"
@@ -3201,6 +3273,7 @@ def strip_cast_and_wear(root):
         "    override fun set(level: Float) {\n"
         "        when {\n"
         "            CastController.state.value.casting -> CastController.setVolume(level)\n"
+        "            LanConnect.speakerPeer.value != null -> LanConnect.setPeerVolume(level)\n"
         "            WearBridge.watchOutput.value.active -> WearBridge.setWatchVolume(level)\n"
         "            DacVolume.level.value != null -> DacVolume.set(level)\n"
         "            else -> system.set(level)\n"
@@ -3212,8 +3285,9 @@ def strip_cast_and_wear(root):
         "            else -> system.set(level)\n"
         "        }\n"
         "    }\n", "the volume bar's setter")
-    if "CastController" in s or "WearBridge" in s or "CastAwareVolume" in s:
-        raise RuleError("AndroidPlayerHost.kt still names Cast or the watch")
+    if "CastController" in s or "WearBridge" in s or "CastAwareVolume" in s \
+            or "LanConnect" in s or "ConnectOutputUi" in s:
+        raise RuleError("AndroidPlayerHost.kt still names Cast, the watch or Laya Connect")
     write(p, s)
     log("gms", "AndroidPlayerHost: no cast state, no CastDialog, no watch output — the host "
                "interface's own no-cast and no-watch defaults answer for them")
@@ -3290,7 +3364,20 @@ def strip_cast_and_wear(root):
         "    @Composable\n"
         "    override fun WearOsRow(onClick: () -> Unit) = WearOsSettingsRow(onClick)\n"
         "\n"), "the Wear OS settings row override")
+    # 1.10.2: the Laya Connect row, whose settings page goes with the package.
+    s = _drop_lines(s, "    override val connectRow: (@Composable () -> Unit) = "
+                       "{ com.music.laya.ui.screens.ConnectSettingsRow() }",
+                    "the Laya Connect settings row override")
     write(p, s)
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+    s = _drop_text(s, (
+        "            // Laya Connect: opens its encrypted key store, then listens if it's on.\n"
+        "            com.music.laya.connect.LanConnect.init(this)\n"),
+        "the Laya Connect init on launch")
+    write(p, s)
+    log("gms", "the Laya Connect settings row and its init on launch removed")
 
     p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
     s = read(p)
@@ -3788,11 +3875,15 @@ def strip_launch_reads(root):
     # ── the lyrics picks ──
     p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/lyrics/LyricsPicks.kt")
     s = read(p)
+    # 1.10.2: install() takes the lock around its read and bumps writeRevision,
+    # so a queued writer from before a re-install bails. The deferred read keeps
+    # both: the revision moves at install, the read happens on first use.
     s = _swap_text(s, (
         "    /** Reads the saved picks from [path] and saves every later one there. */\n"
         "    fun install(path: Path) {\n"
-        "        val saved = runCatching { fs.read(path) { readUtf8() } }.getOrNull().orEmpty()\n"
         "        synchronized(lock) {\n"
+        "            val saved = runCatching { fs.read(path) { readUtf8() } }.getOrNull().orEmpty()\n"
+        "            writeRevision++\n"
         "            file = path\n"
         "            saved.lineSequence().forEach { line ->\n"
         "                val id = line.substringBefore('\\t')\n"
@@ -3814,6 +3905,7 @@ def strip_launch_reads(root):
         "     */\n"
         "    fun install(path: Path) {\n"
         "        synchronized(lock) {\n"
+        "            writeRevision++\n"
         "            file = path\n"
         "            loaded = false\n"
         "        }\n"
@@ -3837,12 +3929,14 @@ def strip_launch_reads(root):
         "        picks[videoId]\n"
         "    }\n"),
         "LyricsPicks lazy open")
+    # The first write of a pick has to read the saved ones first, or saving the
+    # new one alone would drop the rest of the file.
     s = _swap_text(s, (
-        "    operator fun set(videoId: String, source: LyricsSource) {\n"
-        "        synchronized(lock) {\n"
+        "    internal fun save(videoId: String, source: LyricsSource, scope: CoroutineScope): Job {\n"
+        "        val revision = synchronized(lock) {\n"
         "            picks.remove(videoId)\n"), (
-        "    operator fun set(videoId: String, source: LyricsSource) {\n"
-        "        synchronized(lock) {\n"
+        "    internal fun save(videoId: String, source: LyricsSource, scope: CoroutineScope): Job {\n"
+        "        val revision = synchronized(lock) {\n"
         "            ensureLoaded()\n"
         "            picks.remove(videoId)\n"),
         "LyricsPicks set")
@@ -4317,7 +4411,9 @@ def verify(root):
             t = read(os.path.join(b, f))
             for needle in ("play-services", "cast.framework", "playback.cast", "music.laya.wear",
                            "CastController", "CastPlayback", "CastOptionsProvider", "CastDialog",
-                           "RemoteSpeaker", "WearBridge", "WatchInstaller", "wearable"):
+                           "RemoteSpeaker", "WearBridge", "WatchInstaller", "wearable",
+                           "music.laya.connect", "LanConnect", "PeerSpeaker", "ConnectStore",
+                           "ConnectSettingsRow"):
                 if needle in t:
                     left.append(f"{f}:{needle}")
     check("no play-services, cast or wear source left", not left, str(left[:6]))
@@ -4327,12 +4423,19 @@ def verify(root):
           and not os.path.exists(os.path.join(app_src, "wear"))
           and not os.path.exists(os.path.join(app_src, "ui/components/CastDialog.kt"))
           and not os.path.exists(os.path.join(app_src, "ui/screens/WearOsSettings.kt")))
+    # 1.10.2: Laya Connect's LAN speaker was built on the same RemoteSpeaker
+    # plumbing as Cast and the watch, so it went with them.
+    check("the Laya Connect package is deleted too",
+          not os.path.exists(os.path.join(app_src, "connect"))
+          and not os.path.exists(os.path.join(app_src, "ui/screens/ConnectSettings.kt")))
     check("manifest has no Cast options provider or watch service",
           "OPTIONS_PROVIDER_CLASS_NAME" not in man and "wearable" not in man)
     psvc = read(os.path.join(app_src, "playback/PlaybackService.kt"))
     check("the session player reports for no remote speaker",
           "cast.active" not in psvc and "castPlayback" not in psvc
-          and "WearBridge" not in psvc and "CastController" not in psvc)
+          and "WearBridge" not in psvc and "CastController" not in psvc
+          and "peerSpeaker" not in psvc and "LanConnect" not in psvc
+          and "private val speakers" not in psvc)
     check("PlaybackService still has its session player", "private class SessionPlayer(" in psvc)
 
     # songs only: the music video is never resolved, drawn or offered
@@ -4517,6 +4620,7 @@ def verify(root):
             check("the lyrics picks are read on first use, not at launch",
                   "    fun install(path: Path) {\n"
                   "        synchronized(lock) {\n"
+                  "            writeRevision++\n"
                   "            file = path\n"
                   "            loaded = false\n"
                   "        }\n"
@@ -4524,7 +4628,7 @@ def verify(root):
                   and "    private fun ensureLoaded() {\n"
                       "        if (loaded) return\n" in y)
             check("a lyrics pick still loads the saved picks before it writes",
-                  "        synchronized(lock) {\n"
+                  "        val revision = synchronized(lock) {\n"
                   "            ensureLoaded()\n"
                   "            picks.remove(videoId)\n" in y)
         check("the models folder is wiped off the main thread",
@@ -4685,7 +4789,8 @@ def verify(root):
     if os.path.exists(hs):
         t = read(hs)
         check("Spotify's Home rows wait for a refresh gesture at launch",
-              "if (spotifyFeedSeen || !spotifyConnected) SpotifyHomeFeed.refresh(spotifyConnected)" in t)
+              "if (foreground && (spotifyFeedSeen || !spotifyConnected)) "
+              "SpotifyHomeFeed.refresh(spotifyConnected)" in t)
 
     # ── presence: the heartbeat waits for the listener to use the app ────
     ap = os.path.join(root, "app/src/main/java/com/music/laya/data/presence/AndroidPresence.kt")
