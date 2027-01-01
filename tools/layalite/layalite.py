@@ -3333,6 +3333,11 @@ def strip_cast_and_wear(root):
         "                                    onWearOs = { navigator.push(AppRoute.WearOs) }\n"
         "                                        .takeIf { com.music.laya.wear.WatchInstaller"
         ".available(LocalContext.current) },\n"), "the Wear OS settings row")
+    # 1.10.2: Laya Connect's pairing dialog, which lived in ConnectSettings.kt.
+    s = _drop_text(s, (
+        "        // ---- Laya Connect: another device pairing with this one ----\n"
+        "        com.music.laya.ui.screens.ConnectPairingDialog()\n"
+        "\n"), "the Laya Connect pairing dialog")
     i = s.find("} else if (pageRoute == AppRoute.WearOs) {")
     if i < 0:
         raise RuleError("the Wear OS page branch is not in MainActivity.kt")
@@ -3344,8 +3349,9 @@ def strip_cast_and_wear(root):
     s = s[:i + 1] + s[end:]
     s = _drop_lines(s, "AppRoute.WearOs -> stringResource(R.string.wear_os_page_title)",
                     "the Wear OS page title")
-    if "AppRoute.WearOs" in s or "CastController" in s or "WatchInstaller" in s:
-        raise RuleError("MainActivity.kt still names the Wear OS page or Cast")
+    if "AppRoute.WearOs" in s or "CastController" in s or "WatchInstaller" in s \
+            or "ConnectPairingDialog" in s:
+        raise RuleError("MainActivity.kt still names the Wear OS page, Cast or Laya Connect")
     write(p, s)
     log("gms", "MainActivity: the Wear OS page, its route, its settings row and both Cast "
                "guards removed")
@@ -4413,7 +4419,7 @@ def verify(root):
                            "CastController", "CastPlayback", "CastOptionsProvider", "CastDialog",
                            "RemoteSpeaker", "WearBridge", "WatchInstaller", "wearable",
                            "music.laya.connect", "LanConnect", "PeerSpeaker", "ConnectStore",
-                           "ConnectSettingsRow"):
+                           "ConnectSettingsRow", "ConnectPairingDialog"):
                 if needle in t:
                     left.append(f"{f}:{needle}")
     check("no play-services, cast or wear source left", not left, str(left[:6]))
