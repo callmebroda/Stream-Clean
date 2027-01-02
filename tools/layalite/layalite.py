@@ -2618,6 +2618,147 @@ def strip_launch_refresh(root):
     log("refresh", "a returning listener's Home and Spotify rows wait for a user action at launch")
 
 
+def release_background_memory(root):
+    """A backgrounded, idle app lets the hidden BotGuard WebView go.
+
+    This is an **upstream** leak, not one of ours, and it is the largest thing
+    the process holds that nothing ever frees.
+
+    YouTube's PoTokens are minted in a hidden Chromium `WebView`
+    (`PoTokenWebView`, driven by `PoTokenGenerator`), one page per session.
+    That page is a Chromium instance plus its renderer process — tens of
+    megabytes of native memory — and nothing in Laya ever closes it:
+    `PoTokenGenerator.close()` is defined, `TokenProvider.close()` is defined,
+    and neither is called from anywhere in the app, while the app has no
+    `onTrimMemory` at all. So from the first track that needs a PoToken until
+    the process dies the page stays, including while the app sits in the
+    background doing nothing — which is exactly when the low-memory killer
+    picks the largest process it can see.
+
+    The rule fixes it at the source, minimally:
+
+    * `AndroidStreamHooks` keeps the minter it already builds for InnerTubeX and
+      gains `releaseBackgroundMemory()`, which closes it off the main thread.
+      It also carries a `playing` flag.
+    * `PlaybackService` reports whether audio is coming out, on the same
+      `onIsPlayingChanged` the presence rule already uses.
+    * `LayaApplication.onTrimMemory` drops the page when the UI is gone
+      (`TRIM_MEMORY_UI_HIDDEN` or heavier) and nothing is playing. While audio
+      is playing it is kept: every track's resolve asks for a PoToken, and a
+      closed page has to be rebuilt from scratch. Nothing breaks either way —
+      a track that needs a token again recreates the page on demand.
+    """
+    p = os.path.join(root, "app/src/main/java/com/music/laya/data/innertube/AndroidStreamHooks.kt")
+    s = read(p)
+    s = _swap_text(s, "import okio.Path.Companion.toOkioPath\n", (
+        "import kotlinx.coroutines.CoroutineScope\n"
+        "import kotlinx.coroutines.Dispatchers\n"
+        "import kotlinx.coroutines.SupervisorJob\n"
+        "import kotlinx.coroutines.launch\n"
+        "import okio.Path.Companion.toOkioPath\n"),
+        "AndroidStreamHooks coroutine imports")
+    s = _swap_text(s, (
+        "    /** What `InnerTubeXResolver.init(context)` did when it lived in the app. */\n"
+        "    fun initInnerTubeX(context: Context) {\n"), (
+        "    /**\n"
+        "     * The BotGuard minter [initInnerTubeX] handed the extractor.\n"
+        "     *\n"
+        "     * The hidden WebView behind it is a Chromium instance and its renderer\n"
+        "     * process — tens of megabytes of native memory that outlive the track that\n"
+        "     * needed a PoToken. [PoTokenGenerator] keeps one page for the whole session\n"
+        "     * and nothing in the app ever closes it; Laya Cleaned holds it here so a\n"
+        "     * backgrounded app can let it go. See [releaseBackgroundMemory].\n"
+        "     */\n"
+        "    @Volatile\n"
+        "    private var poTokenMinter: PoTokenGenerator? = null\n"
+        "\n"
+        "    /**\n"
+        "     * Whether audio is coming out right now, reported by PlaybackService.\n"
+        "     *\n"
+        "     * A backgrounded app that is still playing keeps its minter: every track's\n"
+        "     * stream resolve asks for a PoToken, and a closed page has to be rebuilt\n"
+        "     * from scratch.\n"
+        "     */\n"
+        "    @Volatile\n"
+        "    var playing: Boolean = false\n"
+        "\n"
+        "    /**\n"
+        "     * Lets go of what only a foreground app needs: the hidden BotGuard WebView,\n"
+        "     * the one large thing this process holds that nothing else ever frees.\n"
+        "     *\n"
+        "     * Called when the app's UI is gone and nothing is playing (see\n"
+        "     * LayaApplication.onTrimMemory), so a backgrounded idle Laya is not the\n"
+        "     * biggest process the low-memory killer sees. Nothing breaks: a track that\n"
+        "     * needs a PoToken again recreates the page on demand.\n"
+        "     */\n"
+        "    fun releaseBackgroundMemory() {\n"
+        "        val minter = poTokenMinter ?: return\n"
+        "        poTokenMinter = null\n"
+        "        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {\n"
+        "            runCatching { minter.close() }\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    /** What `InnerTubeXResolver.init(context)` did when it lived in the app. */\n"
+        "    fun initInnerTubeX(context: Context) {\n"),
+        "AndroidStreamHooks releaseBackgroundMemory")
+    s = _swap_text(s, (
+        "            available = { webViewSupported },\n"
+        "        )\n"), (
+        "            available = { webViewSupported },\n"
+        "        )\n"
+        "        poTokenMinter = poTokens\n"),
+        "AndroidStreamHooks keeps the minter")
+    write(p, s)
+    log("memory", "AndroidStreamHooks keeps the BotGuard minter and can close it: "
+                  "releaseBackgroundMemory(), plus a playing flag")
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/playback/PlaybackService.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "            if (isPlaying) com.music.laya.data.presence.AndroidPresence.start()\n"), (
+        "            if (isPlaying) com.music.laya.data.presence.AndroidPresence.start()\n"
+        "            // A backgrounded app that is still playing keeps its BotGuard minter;\n"
+        "            // see AndroidStreamHooks.releaseBackgroundMemory.\n"
+        "            com.music.laya.data.innertube.AndroidStreamHooks.playing = isPlaying\n"),
+        "PlaybackService reports whether audio is coming out")
+    write(p, s)
+    log("memory", "PlaybackService reports whether audio is coming out, on onIsPlayingChanged")
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    private fun initLastfm() {\n"), (
+        "    /**\n"
+        "     * The app's UI is gone and nothing is playing: let the BotGuard WebView go.\n"
+        "     *\n"
+        "     * The hidden Chromium page that mints YouTube's PoTokens is created on the\n"
+        "     * first track resolve and held for the whole session; nothing in Laya ever\n"
+        "     * closes it, so a backgrounded app keeps tens of megabytes of native memory\n"
+        "     * and a renderer process alive for as long as the process lives — which is\n"
+        "     * what the low-memory killer picks first. Dropping it here costs nothing:\n"
+        "     * the next track that needs a PoToken rebuilds the page.\n"
+        "     *\n"
+        "     * TRIM_MEMORY_UI_HIDDEN is the first level that means the UI has gone, and\n"
+        "     * every heavier level means the same. While audio is playing the minter\n"
+        "     * stays, because every resolve asks it for a token.\n"
+        "     */\n"
+        "    override fun onTrimMemory(level: Int) {\n"
+        "        super.onTrimMemory(level)\n"
+        "        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&\n"
+        "            !com.music.laya.data.innertube.AndroidStreamHooks.playing\n"
+        "        ) {\n"
+        "            com.music.laya.data.innertube.AndroidStreamHooks.releaseBackgroundMemory()\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    private fun initLastfm() {\n"),
+        "LayaApplication onTrimMemory")
+    write(p, s)
+    log("memory", "a backgrounded idle app closes the BotGuard WebView on TRIM_MEMORY_UI_HIDDEN, "
+                  "and keeps it while audio is playing")
+
+
 def strip_cache_floor(root):
     """The audio cache limit can go down to 256 MB; the default stays 512 MB.
 
@@ -4074,6 +4215,7 @@ REQUIRED_FILES = (
     "app/src/main/java/com/music/laya/playback/audio/bluetooth/BluetoothAudioTracker.kt",
     "app/src/main/java/com/music/laya/data/AppUpdateChecker.kt",
     "app/src/main/java/com/music/laya/data/canvas/CanvasCache.kt",
+    "app/src/main/java/com/music/laya/data/innertube/AndroidStreamHooks.kt",
     "app/src/main/java/com/music/laya/data/presence/AndroidPresence.kt",
     "app/src/main/java/com/music/laya/data/sources/DeviceCodecs.kt",
     "app/src/main/java/com/music/laya/data/webdav/WebDavUploadNotifications.kt",
@@ -4864,6 +5006,35 @@ def verify(root):
               and "val oldest = protectedHeads.pollFirst() ?: return" in t
               and "fun applyNow(cache: Cache) = evictCache(cache, 0)" in t)
 
+    # ── the BotGuard WebView is released when the app is backgrounded and idle ──
+    # Upstream mints YouTube's PoTokens in a hidden Chromium WebView and keeps
+    # one page per session; nothing in Laya ever closes it and there is no
+    # onTrimMemory, so a backgrounded app keeps tens of megabytes of native
+    # memory and a renderer process alive until it is killed. These checks hold
+    # the release in place.
+    hooks_p = os.path.join(root, "app/src/main/java/com/music/laya/data/innertube/AndroidStreamHooks.kt")
+    if os.path.exists(hooks_p):
+        t = read(hooks_p)
+        check("the BotGuard minter is kept where the app can close it",
+              "private var poTokenMinter: PoTokenGenerator? = null" in t
+              and "poTokenMinter = poTokens" in t
+              and "fun releaseBackgroundMemory()" in t
+              and "runCatching { minter.close() }" in t
+              and "var playing: Boolean = false" in t)
+    svc_p = os.path.join(root, "app/src/main/java/com/music/laya/playback/PlaybackService.kt")
+    if os.path.exists(svc_p):
+        t = read(svc_p)
+        check("the player reports whether audio is coming out",
+              "com.music.laya.data.innertube.AndroidStreamHooks.playing = isPlaying" in t)
+    app_p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    if os.path.exists(app_p):
+        t = read(app_p)
+        check("a backgrounded idle app lets the BotGuard WebView go",
+              "override fun onTrimMemory(level: Int)" in t
+              and "TRIM_MEMORY_UI_HIDDEN" in t
+              and "AndroidStreamHooks.releaseBackgroundMemory()" in t
+              and "AndroidStreamHooks.playing" in t)
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -4897,6 +5068,7 @@ def strip(root):
                strip_launch_lyrics, strip_laya_only_launch,
                strip_downloads, strip_launch_reads, strip_presence_deferral, strip_launch_deferrals,
                strip_launch_refresh,
+               release_background_memory,
                strip_cache_floor,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):

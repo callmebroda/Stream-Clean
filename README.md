@@ -61,6 +61,11 @@ is forced off and its cache is never opened. At launch the first frame no longer
 thread, which opens the keystore-backed stores, the source registry and the lossless sessions off the
 main thread.
 
+**Background memory:** the hidden BotGuard WebView that mints YouTube's PoTokens is closed when the
+app is in the background and nothing is playing, and kept while audio is playing. Upstream never
+closes that page, so a backgrounded app held a Chromium instance and its renderer process until the
+low-memory killer took it.
+
 **Left alone:** Tidal, Qobuz, the addon sources, read-ahead (the next track's prefetch) and the
 lossless/source probe, automix and karaoke.
 

@@ -37,6 +37,7 @@ python3 layalite.py verify --dest ./x
 | `images` | PNGs over 100 KB re-encoded as WebP |
 | `fonts` | variable axes pinned except weight, glyphs subset to Latin |
 | `presence` | the public "apps open right now" heartbeat no longer runs at launch. `AndroidPresence.install` only records the application; the prefs read, the lifecycle observer and the first POST wait for `AndroidPresence.start()`, which the first gesture on the window (`MainActivity.onUserInteraction`) or the first track that plays calls. A cold start sends nothing. The count itself is untouched: a listener who is using Laya still counts, and the close POST still goes when the app leaves the screen |
+| `memory` | the hidden BotGuard `WebView` that mints YouTube's PoTokens is closed when the app is in the background and nothing is playing (`TRIM_MEMORY_UI_HIDDEN`), and kept while audio is playing. This fixes an upstream leak, not one of ours: `PoTokenGenerator` keeps one page per session, `PoTokenGenerator.close()` and `TokenProvider.close()` exist and are called from nowhere in Laya, and the app has no `onTrimMemory` at all, so a backgrounded Laya held a Chromium instance and its renderer process until the low-memory killer took it |
 | `ci` | `build-laya.yml`, triggered by `laya-v*` tags or manually |
 
 ## Notes
